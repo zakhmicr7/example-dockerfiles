@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir \
     jinja2==2.10 \
     pyyaml==5.3 \
     requests==2.19.1 \
-    urllib3==1.24.1
+    urllib3==1.23
 
 COPY app.py .
 
