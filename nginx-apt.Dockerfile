@@ -1,6 +1,6 @@
 # Test image for the hardening agent: nginx on Debian with apt packages,
 # a config written at build time and a curl health check.
-FROM nginx:1.27-bookworm
+FROM nginx:1.30-trixie
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates gettext-base libpcre2-8-0 \
