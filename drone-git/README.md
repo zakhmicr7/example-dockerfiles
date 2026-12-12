@@ -1,0 +1,32 @@
+# drone-git
+
+Drone plugin to clone `git` repositories.
+
+Run the following script to install git-leaks support to this repo.
+```
+chmod +x ./git-hooks/install.sh
+./git-hooks/install.sh
+```
+
+## Build 
+
+Build the Docker image with the following commands:
+
+```
+docker build --rm -f docker/Dockerfile.linux.amd64 -t harness/drone-git .
+```
+
+## Usage
+
+Clone a commit:
+
+```
+docker run --rm \
+  -e DRONE_WORKSPACE=/drone \
+  -e DRONE_REMOTE_URL=https://github.com/drone/envsubst.git \
+  -e DRONE_BUILD_EVENT=push \
+  -e DRONE_COMMIT_SHA=15e3f9b7e16332eee3bbdff9ef31f95d23c5da2c \
+  -e DRONE_COMMIT_BRANCH=master \
+  -w "/home/drone"
+  harness/drone-git
+```

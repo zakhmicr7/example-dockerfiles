@@ -1,0 +1,8 @@
+package: hsacore
+output: hsacore.gen.go
+generate:
+  models: true
+  client: true
+output-options:
+  include-tags:
+    - Ingest

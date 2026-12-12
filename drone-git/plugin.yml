@@ -1,0 +1,5 @@
+run:
+  bash:
+    path: posix/script
+  pwsh:
+    path: windows/clone.ps1

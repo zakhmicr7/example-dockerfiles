@@ -1,0 +1,165 @@
+#!/bin/sh
+
+set -e
+
+dir=$(dirname "$0")
+
+# if PLUGIN_ONLY_COPY_FILE_CONTENT is set, only copy the file content
+if [ "$PLUGIN_ONLY_COPY_FILE_CONTENT" = "true" ]; then
+	sh "$dir/copy-file-content"
+	exit 0
+fi
+
+if [ ! -z "${DRONE_WORKSPACE}" ]; then
+	mkdir -p ${DRONE_WORKSPACE}
+	cd ${DRONE_WORKSPACE}
+fi
+
+# Check if isolation mode is enabled
+if [ -n "$HARNESS_GIT_CONFIG_FOLDER" ]; then
+	# Create isolated local directory for credentials and configs
+	# This allows parallel execution without conflicts
+	mkdir -p "${HARNESS_GIT_CONFIG_FOLDER}"
+	chmod 700 "${HARNESS_GIT_CONFIG_FOLDER}"
+	# Export isolated HOME for git credential operations
+	# Git will look for .netrc and .ssh in this location
+	export HOME="${HARNESS_GIT_CONFIG_FOLDER}"
+	export GIT_CONFIG_GLOBAL="${HARNESS_GIT_CONFIG_FOLDER}/.gitconfig"
+	touch "${GIT_CONFIG_GLOBAL}"
+	chmod 600 "${GIT_CONFIG_GLOBAL}"
+	echo "[INFO] Running in isolated mode - credentials will be stored in ${HARNESS_GIT_CONFIG_FOLDER}"
+else
+	# Original behavior: use global HOME directory
+	# force the home directory path.
+	if [ "$HOME" != "/home/drone" ]; then
+		if [ -d "/home/drone" ]; then
+			echo "[DEBUG] setting default home directory"
+			export HOME=/home/drone
+		fi
+	fi
+fi
+
+# if the netrc enviornment variables exist, write
+# the netrc file.
+
+if [ ! -z "${DRONE_NETRC_MACHINE}" ]; then
+	cat <<EOF > ${HOME}/.netrc
+machine ${DRONE_NETRC_MACHINE}
+login ${DRONE_NETRC_USERNAME}
+password ${DRONE_NETRC_PASSWORD}
+EOF
+fi
+
+# if the ssh_key environment variable exists, write
+# the ssh key and add the netrc machine to the
+# known hosts file.
+
+if [ ! -z "${DRONE_SSH_KEY}" ]; then
+	mkdir -p ${HOME}/.ssh
+	echo "$DRONE_SSH_KEY" > ${HOME}/.ssh/id_rsa
+	chmod 600 ${HOME}/.ssh/id_rsa
+
+	touch ${HOME}/.ssh/known_hosts
+	chmod 600 ${HOME}/.ssh/known_hosts
+
+	SSH_PORT_FLAG=""
+	if [ ! -z "${DRONE_NETRC_PORT}" ]; then
+		SSH_PORT_FLAG="-p ${DRONE_NETRC_PORT}"
+	fi
+
+	SSH_KEYSCAN_TIMEOUT_FLAG=""
+	if [ ! -z "${PLUGIN_SSH_KEYSCAN_TIMEOUT}" ]; then
+		SSH_KEYSCAN_TIMEOUT_FLAG="-T ${PLUGIN_SSH_KEYSCAN_TIMEOUT}"
+	fi
+
+	if [ ! -z "${DRONE_SSH_PASSPHRASE}" ]; then
+		ssh-keygen -p -f ${HOME}/.ssh/id_rsa -P ${DRONE_SSH_PASSPHRASE} -N ""
+	fi
+
+	# RHEL 9 FIPS mode blocks curve25519-sha256 KEX (X25519 is not NIST-approved); retry with FIPS-safe algorithms.
+	FIPS_KEX="ecdh-sha2-nistp256,ecdh-sha2-nistp384,diffie-hellman-group14-sha256"
+	FIPS_HKA="rsa-sha2-512,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384"
+	KEYSCAN_ERR="${HOME}/.ssh/keyscan.err"
+
+	set +e
+	ssh-keyscan -H ${SSH_PORT_FLAG} ${SSH_KEYSCAN_TIMEOUT_FLAG} ${DRONE_NETRC_MACHINE} > ${HOME}/.ssh/known_hosts 2>"${KEYSCAN_ERR}" \
+		|| ssh-keyscan -H -o "KexAlgorithms=${FIPS_KEX}" -o "HostKeyAlgorithms=${FIPS_HKA}" ${SSH_PORT_FLAG} ${SSH_KEYSCAN_TIMEOUT_FLAG} ${DRONE_NETRC_MACHINE} > ${HOME}/.ssh/known_hosts 2>"${KEYSCAN_ERR}"
+	KEYSCAN_EXIT=$?
+	set -e
+
+	if [ "${KEYSCAN_EXIT}" -eq 0 ]; then
+		export GIT_SSH_COMMAND="ssh -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -i ${HOME}/.ssh/id_rsa ${SSH_PORT_FLAG} -F /dev/null"
+	else
+		echo "[SSH-DIAG] ssh-keyscan failed; falling back to StrictHostKeyChecking=accept-new" >&2
+		cat "${KEYSCAN_ERR}" >&2 || true
+		export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=accept-new -o KexAlgorithms=${FIPS_KEX} -o HostKeyAlgorithms=${FIPS_HKA} -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -i ${HOME}/.ssh/id_rsa ${SSH_PORT_FLAG} -F /dev/null"
+	fi
+fi
+
+# AWS codecommit support using AWS access key & secret key
+# Refer: https://docs.aws.amazon.com/codecommit/latest/userguide/setting-up-https-unixes.html
+
+if [ ! -z "$DRONE_AWS_ACCESS_KEY" ]; then
+	if [ -n "$HARNESS_GIT_CONFIG_FOLDER" ]; then
+		mkdir -p "${HARNESS_GIT_CONFIG_FOLDER}/.aws"
+		chmod 700 "${HARNESS_GIT_CONFIG_FOLDER}/.aws"
+		# Set AWS config to use local directory
+		export AWS_CONFIG_FILE="${HARNESS_GIT_CONFIG_FOLDER}/.aws/config"
+		export AWS_SHARED_CREDENTIALS_FILE="${HARNESS_GIT_CONFIG_FOLDER}/.aws/credentials"
+	fi
+	aws configure set aws_access_key_id $DRONE_AWS_ACCESS_KEY
+	aws configure set aws_secret_access_key $DRONE_AWS_SECRET_KEY
+	aws configure set default.region $DRONE_AWS_REGION
+
+	git config --global credential.helper '!aws codecommit credential-helper $@'
+	git config --global credential.UseHttpPath true
+fi
+
+# configure git global behavior and parameters via the
+# following environment variables:
+
+
+if [ -z "${DRONE_COMMIT_AUTHOR_NAME}" ]; then
+	export DRONE_COMMIT_AUTHOR_NAME=drone
+fi
+
+if [ -z "${DRONE_COMMIT_AUTHOR_EMAIL}" ]; then
+	export DRONE_COMMIT_AUTHOR_EMAIL=drone@localhost
+fi
+
+export GIT_AUTHOR_NAME=${DRONE_COMMIT_AUTHOR_NAME}
+export GIT_AUTHOR_EMAIL=${DRONE_COMMIT_AUTHOR_EMAIL}
+export GIT_COMMITTER_NAME=${DRONE_COMMIT_AUTHOR_NAME}
+export GIT_COMMITTER_EMAIL=${DRONE_COMMIT_AUTHOR_EMAIL}
+
+# invoke the sub-script based on the drone event type.
+# TODO we should ultimately look at the ref, since
+# we need something compatible with deployment events.
+
+CLONE_TYPE=$DRONE_BUILD_EVENT
+case $DRONE_COMMIT_REF in
+  refs/tags/* ) CLONE_TYPE=tag ;;
+  refs/pull/* ) CLONE_TYPE=pull_request ;;
+  refs/pull-request/* ) CLONE_TYPE=pull_request ;;
+  refs/merge-requests/* ) CLONE_TYPE=pull_request ;;
+esac
+
+sh "$dir/common"
+
+case $CLONE_TYPE in
+pull_request)
+	sh "$dir/clone-pull-request"
+	;;
+tag)
+	sh "$dir/clone-tag"
+	;;
+*)
+	sh "$dir/clone-commit"
+	;;
+esac
+
+sh "$dir/post-fetch"
+
+sh "$dir/copy-file-content"
+
+# Build tool detection and metrics collection now handled by main binary

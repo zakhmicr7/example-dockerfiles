@@ -1,0 +1,74 @@
+version: '3'
+
+vars:
+  VERSION_FILE: build.properties
+  BUILD_MAJOR:
+    sh: grep 'build.major=' {{.VERSION_FILE}} | cut -d'=' -f2
+  BUILD_MINOR:
+    sh: grep 'build.minor=' {{.VERSION_FILE}} | cut -d'=' -f2
+  BUILD_PATCH:
+    sh: grep 'build.patch=' {{.VERSION_FILE}} | cut -d'=' -f2
+  VERSION: "{{.BUILD_MAJOR}}.{{.BUILD_MINOR}}.{{.BUILD_PATCH}}"
+  COMMIT_SHA:
+    sh: git rev-parse HEAD 2>/dev/null || echo "unknown"
+  VERSION_LD_FLAG: "-X 'github.com/harness/hsa-plugins/version.Version={{.VERSION}}'"
+  COMMIT_SHA_LD_FLAG: "-X 'github.com/harness/hsa-plugins/version.GitCommit={{.COMMIT_SHA}}'"
+  LD_FLAGS: -ldflags "-s -w {{.VERSION_LD_FLAG}} {{.COMMIT_SHA_LD_FLAG}}"
+
+tasks:
+  compile-repo-scan:
+    summary: Compiles the hsa-repo-scan plugin binary
+    vars:
+      GOOS:
+        sh: go env GOOS
+      GOARCH:
+        sh: go env GOARCH
+    env:
+      GOOS: "{{.GOOS}}"
+      GOARCH: "{{.GOARCH}}"
+      CGO_ENABLED: "0"
+    deps:
+      - generate
+    cmds:
+      - go build -buildvcs=false {{.LD_FLAGS}} -o hsa-repo-scan-plugin ./cmd/repo-scan
+
+  compile:
+    summary: Compiles all hsa-plugins binaries
+    cmds:
+      - task: compile-repo-scan
+
+  repo-scan-image-prod:
+    summary: Builds the hsa-repo-scan Docker image (prod target)
+    cmds:
+      - ./scripts/build-docker.sh repo-scan --target prod
+
+  repo-scan-image-debug:
+    summary: Builds the hsa-repo-scan Docker image (debug target)
+    cmds:
+      - ./scripts/build-docker.sh repo-scan --target debug
+
+  test:
+    summary: Runs all tests with race detector
+    cmds:
+      - go test -race ./...
+
+  check-coverage:
+    summary: Runs tests and verifies coverage meets 80% threshold
+    cmds:
+      - go test -coverprofile=coverage.out ./...
+      - go tool cover -func=coverage.out | grep total | awk '{if ($3+0 < 80) {print "Coverage below 80%"; exit 1}}'
+
+  lint:
+    summary: Runs golangci-lint
+    cmds:
+      - golangci-lint run
+
+  generate:
+    summary: Regenerates code
+    cmds:
+      - go generate ./...
+
+  install-tools:
+    summary: Installs required build tools
+    cmds:
+      - go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest

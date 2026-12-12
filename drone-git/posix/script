@@ -1,0 +1,2 @@
+dir=$(dirname "$0")
+sh "$dir/clone"
