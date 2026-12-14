@@ -1,0 +1,164 @@
+#!/bin/bash
+
+# Prerequisites for using multi cluster services in GKE
+# gcloud services enable multiclusterservicediscovery.googleapis.com gkehub.googleapis.com cloudresourcemanager.googleapis.com trafficdirector.googleapis.com dns.googleapis.com
+# gcloud container fleet multi-cluster-services enable
+# gcloud projects add-iam-policy-binding cloud-dev-112233 --member "serviceAccount:cloud-dev-112233.svc.id.goog[gke-mcs/gke-mcs-importer]" --role "roles/compute.networkViewer"
+# Check https://cloud.google.com/kubernetes-engine/docs/how-to/multi-cluster-services for more
+
+set -o errexit
+set -o xtrace
+
+test_dir=$(realpath $(dirname $0))
+. ${test_dir}/../functions
+
+if [[ "$GKE" -ne 1 ]]; then
+	echo "Skip the test. We run it for GKE only"
+	exit 0
+fi
+
+wait_mcs_api() {
+	set +o xtrace
+	echo -n 'waiting for MCS APIs are registered'
+	until [[ $(kubectl_bin api-resources | grep ServiceExport | wc -l) -eq 1 ]]; do
+		let retry+=1
+		if [ $retry -ge 64 ]; then
+			echo max retry count $retry reached. Something went wrong with MCS, probably a problem on GCP side.
+			exit 1
+		fi
+		echo -n .
+		sleep 5
+	done
+	echo
+	set -o xtrace
+}
+
+wait_service_import() {
+	set +o xtrace
+	retry=0
+	echo -n 'waiting for cluster services to be imported'
+	until [[ "$(kubectl_bin get serviceimport --ignore-not-found | grep -v 'NAME' | wc -l)" -eq "9" ]]; do
+		let retry+=1
+		if [ $retry -ge 64 ]; then
+			echo max retry count $retry reached. Something went wrong with MCS, probably a problem in gke-mcs-importer.
+			exit 1
+		fi
+		echo -n .
+		sleep 10
+	done
+	echo
+	set -o xtrace
+}
+
+wait_service_export() {
+	set +o xtrace
+	retry=0
+	sleep 7 # wait for two reconcile loops ;)  3 sec x 2 times + 1 sec = 7 seconds
+	echo -n 'waiting for cluster services to be exported'
+	until [[ "$(kubectl_bin get serviceexport --ignore-not-found | grep -v 'NAME' | wc -l)" -eq "9" ]]; do
+		let retry+=1
+		if [ $retry -ge 64 ]; then
+			echo max retry count $retry reached. Something went wrong with MCS, probably a problem in gke-mcs-exporter.
+			exit 1
+		fi
+		echo -n .
+		sleep 10
+	done
+	echo
+	set -o xtrace
+}
+
+# Wait until ServiceExport/ServiceImport objects are gone before the cluster is
+# deregistered from the fleet. Once the membership is deleted the gke-mcs
+# controllers stop clearing their finalizers, so the namespace would otherwise
+# get stuck in Terminating and hang the whole job until the pipeline timeout.
+wait_mcs_cleanup() {
+	set +o xtrace
+	retry=0
+	echo -n 'waiting for MCS services to be removed'
+	until [[ "$(kubectl_bin get serviceexport,serviceimport --ignore-not-found 2>/dev/null | grep -v 'NAME' | wc -l)" -eq "0" ]]; do
+		let retry+=1
+		if [ $retry -ge 30 ]; then
+			echo
+			echo "MCS objects still present after ${retry} retries; clearing finalizers"
+			for name in $(kubectl_bin get serviceexport,serviceimport -o name --ignore-not-found); do
+				kubectl_bin patch "$name" --type=merge -p '{"metadata":{"finalizers":[]}}' || true
+			done
+			break
+		fi
+		echo -n .
+		sleep 5
+	done
+	echo
+	set -o xtrace
+}
+
+desc "Register Kubernetes cluster"
+
+cat <<EOF | add_arch_to_podspecs - | kubectl_bin -n default apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: curl
+  namespace: default
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: curl
+      image: docker.io/alpine/curl:latest
+      imagePullPolicy: Always
+      command: ["sh"]
+      args:
+      - -c
+      - "sleep 100500"
+EOF
+
+kubectl -n default wait --for=condition=Ready pod/curl
+log "pod/curl is ready"
+
+k8s_cluster_name=$(kubectl exec -n default -it curl -- curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/attributes/cluster-name)
+k8s_cluster_region=$(kubectl exec -n default -it curl -- curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/attributes/cluster-location)
+log "gke-cluster=${k8s_cluster_region}/${k8s_cluster_name}"
+
+gcloud container hub memberships register ${k8s_cluster_name} --gke-cluster ${k8s_cluster_region}/${k8s_cluster_name} --enable-workload-identity
+log "GKE cluster ${k8s_cluster_region}/${k8s_cluster_name} is registered to the hub"
+
+kubectl -n default delete pod curl
+
+wait_mcs_api
+
+create_infra "$namespace"
+desc 'create first PSMDB cluster'
+cluster="some-name"
+
+kubectl_bin apply \
+	-f "$conf_dir/secrets.yml" \
+	-f "$conf_dir/client.yml"
+
+apply_s3_storage_secrets
+create_runtime_class
+
+apply_cluster "$test_dir/conf/$cluster.yml"
+desc 'check if all 3 Pods started'
+wait_for_running $cluster-rs0 3
+wait_for_running $cluster-cfg 3 "false"
+wait_for_running $cluster-mongos 3
+wait_cluster_consistency "${cluster}"
+
+desc "enable MCS"
+kubectl_bin patch psmdb ${cluster} --type json -p='[{"op":"add","path":"/spec/multiCluster/enabled","value":true}]'
+
+desc "check if ServiceExport objects are created"
+wait_service_export
+wait_service_import
+wait_cluster_consistency "${cluster}"
+
+desc "disable MCS and wait for exported/imported services to be removed"
+kubectl_bin patch psmdb ${cluster} --type json -p='[{"op":"replace","path":"/spec/multiCluster/enabled","value":false}]'
+wait_mcs_cleanup
+
+desc "delete cluster membership"
+gcloud container fleet memberships delete $k8s_cluster_name --quiet
+
+destroy $namespace
+desc 'test passed'

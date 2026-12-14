@@ -1,0 +1,251 @@
+#!/bin/bash
+
+set -o errexit
+set -o xtrace
+
+test_dir=$(realpath "$(dirname "$0")")
+. "${test_dir}/../functions"
+set_debug
+
+custom_port='27019'
+
+check_data() {
+	local postfix=$1
+
+	for i in $(seq 0 2); do
+		compare_mongos_cmd "find" "myApp:myPass@$cluster-mongos.$namespace" "${postfix}${i/0/}" ".svc.cluster.local" "myApp${i/0/}" "test" "$custom_port"
+	done
+}
+
+create_infra "$namespace"
+
+deploy_s3_storage
+
+desc "create first PSMDB cluster with custom port $custom_port"
+cluster="some-name"
+kubectl_bin apply \
+	-f "$conf_dir/secrets.yml" \
+	-f "$conf_dir/client.yml"
+
+apply_s3_storage_secrets
+create_runtime_class
+
+apply_cluster "$test_dir/conf/$cluster-rs0.yml"
+desc 'check if all 3 Pods started'
+wait_for_running $cluster-rs0 3
+wait_for_running $cluster-cfg 3 "false"
+wait_for_running $cluster-mongos 3
+
+sleep 10
+
+desc 'check if service and statefulset created with expected config'
+compare_kubectl statefulset/$cluster-rs0
+compare_kubectl statefulset/$cluster-rs1
+compare_kubectl statefulset/$cluster-rs2
+compare_kubectl statefulset/$cluster-cfg
+compare_kubectl statefulset/$cluster-mongos ""
+
+kubectl_bin apply -f "$test_dir/conf/mongos-secret.yml"
+sleep 10
+wait_for_running $cluster-mongos 3
+
+compare_kubectl statefulset/$cluster-mongos "-secret"
+
+desc 'checking hookscripts'
+
+kubectl_bin logs "$cluster-rs0-0" backup-agent | grep -q 'Backup Hookscript started' \
+	|| {
+		echo "Missing: rs0 backup-agent hookscript"
+		exit 1
+	}
+kubectl_bin logs "$cluster-rs0-0" | grep -q 'RS0 Hookscript started' \
+	|| {
+		echo "Missing: rs0 mongod hookscript"
+		exit 1
+	}
+
+kubectl_bin logs "$cluster-rs1-0" backup-agent | grep -q 'Backup Hookscript started' \
+	|| {
+		echo "Missing: rs1 backup-agent hookscript"
+		exit 1
+	}
+kubectl_bin logs "$cluster-rs1-0" | grep -q 'RS1 Hookscript started' \
+	|| {
+		echo "Missing: rs1 mongod hookscript"
+		exit 1
+	}
+
+kubectl_bin logs "$cluster-rs2-0" backup-agent | grep -q 'Backup Hookscript started' \
+	|| {
+		echo "Missing: rs2 backup-agent hookscript"
+		exit 1
+	}
+kubectl_bin logs "$cluster-rs2-0" | grep -q 'RS2 Hookscript started' \
+	|| {
+		echo "Missing: rs2 mongod hookscript"
+		exit 1
+	}
+
+kubectl_bin logs "$cluster-cfg-0" backup-agent | grep -q 'Backup Hookscript started' \
+	|| {
+		echo "Missing: cfg backup-agent hookscript"
+		exit 1
+	}
+
+kubectl_bin logs "$cluster-cfg-0" | grep -q 'CFG Hookscript started' \
+	|| {
+		echo "Missing: cfg mongod hookscript"
+		exit 1
+	}
+
+kubectl_bin logs "$cluster-mongos-0" | grep -q 'Mongos Hookscript started' \
+	|| {
+		echo "Missing: cfg mongos hookscript"
+		exit 1
+	}
+
+desc 'write data, read from all'
+run_mongos \
+	'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"},{db:"myApp1",role:"readWrite"},{db:"myApp2",role:"readWrite"}]})' \
+	"userAdmin:userAdmin123456@$cluster-mongos.$namespace" "" "" "" "$custom_port"
+run_mongos \
+	'sh.enableSharding("myApp","rs0")' \
+	"clusterAdmin:clusterAdmin123456@$cluster-mongos.$namespace" "" "" "" "$custom_port"
+run_mongos \
+	'sh.enableSharding("myApp1","rs1")' \
+	"clusterAdmin:clusterAdmin123456@$cluster-mongos.$namespace" "" "" "" "$custom_port"
+run_mongos \
+	'sh.enableSharding("myApp2","rs2")' \
+	"clusterAdmin:clusterAdmin123456@$cluster-mongos.$namespace" "" "" "" "$custom_port"
+insert_data_mongos "100500" "myApp" "" "$custom_port"
+insert_data_mongos "100500" "myApp1" "" "$custom_port"
+insert_data_mongos "100500" "myApp2" "" "$custom_port"
+minikube_sleep
+compare_mongos_cmd "find" "myApp:myPass@$cluster-mongos.$namespace" "" "" "" "" "$custom_port"
+
+wait_backup_agent $cluster-rs0-0
+wait_backup_agent $cluster-rs0-1
+wait_backup_agent $cluster-rs0-2
+wait_backup_agent $cluster-rs1-0
+wait_backup_agent $cluster-rs1-1
+wait_backup_agent $cluster-rs1-2
+wait_backup_agent $cluster-rs2-0
+wait_backup_agent $cluster-rs2-1
+wait_backup_agent $cluster-rs2-2
+backup_name_aws="backup-aws-s3"
+backup_name_local_s3="backup-local-s3"
+backup_name_gcp="backup-gcp-cs"
+backup_name_azure="backup-azure-blob"
+backup_name_oss_native="backup-oss-native"
+
+desc 'run backups'
+run_backup local-s3
+if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
+	run_backup aws-s3
+	run_backup gcp-cs
+	run_backup azure-blob
+	run_backup oss-native
+
+	wait_backup "$backup_name_aws"
+	wait_backup "$backup_name_gcp"
+	wait_backup "$backup_name_azure"
+	wait_backup "$backup_name_oss_native"
+fi
+wait_backup "$backup_name_local_s3"
+
+sleep 5
+
+if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
+	desc 'check backup and restore -- aws-s3'
+	backup_dest_aws=$(get_backup_dest "$backup_name_aws")
+	_aws_env_save
+	setup_aws_credentials
+	check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
+	check_backup_existence_aws "$backup_dest_aws" "/rs1/myApp1.test.gz"
+	check_backup_existence_aws "$backup_dest_aws" "/rs2/myApp2.test.gz"
+	_aws_env_restore
+	insert_data_mongos "100501" "myApp" "" "$custom_port"
+	insert_data_mongos "100501" "myApp1" "" "$custom_port"
+	insert_data_mongos "100501" "myApp2" "" "$custom_port"
+	check_data "-2nd"
+	run_restore "$backup_name_aws"
+	wait_restore "$backup_name_aws" "$cluster"
+	check_data
+
+	desc 'check backup and restore -- gcp-cs'
+	backup_dest_gcp=$(get_backup_dest "$backup_name_gcp")
+	setup_gcs_credentials
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs0/myApp.test.gz"
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs1/myApp1.test.gz"
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs2/myApp2.test.gz"
+	insert_data_mongos "100501" "myApp" "" "$custom_port"
+	insert_data_mongos "100501" "myApp1" "" "$custom_port"
+	insert_data_mongos "100501" "myApp2" "" "$custom_port"
+	check_data "-2nd"
+	run_restore "$backup_name_gcp"
+	wait_restore "$backup_name_gcp" "$cluster"
+	check_data
+
+	desc 'check backup and restore -- azure-blob'
+	backup_dest_azure=$(get_backup_dest "$backup_name_azure")
+	setup_azure_credentials
+	check_backup_existence_azure "$backup_dest_azure" "/rs0/myApp.test.gz"
+	check_backup_existence_azure "$backup_dest_azure" "/rs1/myApp1.test.gz"
+	check_backup_existence_azure "$backup_dest_azure" "/rs2/myApp2.test.gz"
+	insert_data_mongos "100501" "myApp" "" "$custom_port"
+	insert_data_mongos "100501" "myApp1" "" "$custom_port"
+	insert_data_mongos "100501" "myApp2" "" "$custom_port"
+	check_data "-2nd"
+	run_restore "$backup_name_azure"
+	wait_restore "$backup_name_azure" "$cluster"
+	check_data
+
+	desc 'check backup and restore -- oss-native'
+	backup_dest_oss_native=$(get_backup_dest "$backup_name_oss_native")
+	backup_endpoint_oss_native=$(get_backup_storage_oss_field "$backup_name_oss_native" "endpointUrl")
+	backup_region_oss_native=$(get_backup_storage_oss_field "$backup_name_oss_native" "region")
+	check_backup_in_storage ${backup_name_oss_native} oss rs0 'myApp.test.gz'
+	check_backup_in_storage ${backup_name_oss_native} oss rs1 'myApp1.test.gz'
+	check_backup_in_storage ${backup_name_oss_native} oss rs2 'myApp2.test.gz'
+	insert_data_mongos "100501" "myApp" "" "$custom_port"
+	insert_data_mongos "100501" "myApp1" "" "$custom_port"
+	insert_data_mongos "100501" "myApp2" "" "$custom_port"
+	check_data "-2nd"
+	run_restore "$backup_name_oss_native"
+	wait_restore "$backup_name_oss_native" "$cluster"
+	check_data
+fi
+
+desc 'check backup and restore -- local-s3'
+check_backup_in_storage ${backup_name_local_s3} local-s3 rs0 'myApp.test.gz'
+insert_data_mongos "100501" "myApp" "" "$custom_port"
+insert_data_mongos "100501" "myApp1" "" "$custom_port"
+insert_data_mongos "100501" "myApp2" "" "$custom_port"
+check_data "-2nd"
+run_restore "$backup_name_local_s3"
+wait_restore "$backup_name_local_s3" "$cluster"
+check_data
+
+desc 'delete backup and check if it is removed from bucket -- local-s3'
+kubectl_bin delete psmdb-backup --all
+
+backup_exists=$(aws_cli_s3 http://s3-storage-all-in-one:8333 s3 ls s3://operator-testing/ \
+	| grep -c ${backup_dest_local_s3}_ | cat)
+if [[ $backup_exists -eq 1 ]]; then
+	echo "Backup was not removed from bucket -- local-s3"
+	exit 1
+fi
+
+if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
+	check_backup_deletion_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
+	check_backup_deletion_gcs "$backup_dest_gcp" "/rs0/myApp.test.gz"
+	check_backup_deletion_azure "$backup_dest_azure" "/rs0/myApp.test.gz"
+	check_backup_deletion_oss "$backup_dest_oss_native" "/rs0/myApp.test.gz" "$backup_endpoint_oss_native" "$backup_region_oss_native"
+fi
+
+# Temporarily skipping this check
+# desc 'check for passwords leak'
+# check_passwords_leak
+
+destroy "$namespace"
+desc 'test passed'

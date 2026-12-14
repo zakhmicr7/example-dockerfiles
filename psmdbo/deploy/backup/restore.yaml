@@ -1,0 +1,42 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDBRestore
+metadata:
+  name: restore1
+spec:
+  clusterName: my-cluster-name
+  backupName: backup1
+#  selective:
+#    withUsersAndRoles: true
+#    namespaces:
+#    - "db.collection"
+#    nsFrom: "db1.col1"
+#    nsTo: "db1.col2"
+#  replsetRemapping:
+#    rs0: shard0
+#    rs1: shard1
+#  pitr:
+#    type: date
+#    date: YYYY-MM-DD HH:MM:SS
+#  backupSource:
+#    type: physical
+#    destination: s3://S3-BACKUP-BUCKET-NAME-HERE/BACKUP-DESTINATION
+#    s3:
+#      credentialsSecret: my-cluster-name-backup-s3
+#      serverSideEncryption:
+#        kmsKeyID: REDACTED
+#        sseAlgorithm: AES256
+#        sseCustomerAlgorithm: AES256
+#        sseCustomerKey: REDACTED
+#      region: us-west-2
+#      bucket: S3-BACKUP-BUCKET-NAME-HERE
+#      endpointUrl: https://s3.us-west-2.amazonaws.com/
+#      prefix: ""
+#    snapshots:
+#      - replsetName: rs0
+#        snapshotName: YOUR-RS0-SNAPSHOT-NAME
+#      - replsetName: cfg
+#        snapshotName: YOUR-CFG-SNAPSHOT-NAME
+#    azure:
+#      credentialsSecret: SECRET-NAME
+#      prefix: PREFIX-NAME
+#      container: CONTAINER-NAME

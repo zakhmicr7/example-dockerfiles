@@ -1,0 +1,661 @@
+package perconaservermongodb
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+
+	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
+	"github.com/percona/percona-server-mongodb-operator/pkg/util"
+)
+
+func (r *ReconcilePerconaServerMongoDB) reconcileSSL(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	if !cr.TLSEnabled() {
+		return nil
+	}
+
+	secretObj := corev1.Secret{}
+	secretInternalObj := corev1.Secret{}
+	errSecret := r.client.Get(
+		ctx,
+		types.NamespacedName{
+			Namespace: cr.Namespace,
+			Name:      api.SSLSecretName(cr),
+		},
+		&secretObj,
+	)
+	if client.IgnoreNotFound(errSecret) != nil {
+		return errors.Wrap(errSecret, "get SSL secret")
+	}
+	isCustomSecret, serr := tls.IsSecretCreatedByUser(ctx, r.client, cr, &secretObj)
+	if serr != nil {
+		return errors.Wrap(serr, "failed to check if secret is created by user")
+	}
+	errInternalSecret := r.client.Get(
+		ctx,
+		types.NamespacedName{
+			Namespace: cr.Namespace,
+			Name:      api.SSLInternalSecretName(cr),
+		},
+		&secretInternalObj,
+	)
+	if client.IgnoreNotFound(errInternalSecret) != nil {
+		return errors.Wrap(errInternalSecret, "get internal SSL secret")
+	}
+	isCustomSecretInternal, serr := tls.IsSecretCreatedByUser(ctx, r.client, cr, &secretInternalObj)
+	if serr != nil {
+		return errors.Wrap(serr, "failed to check if internal secret is created by user")
+	}
+
+	if errSecret == nil && isCustomSecret {
+		// We shouldn't do anything if the user has created a custom ssl secret.
+		// We should also allow the use of operator without internal ssl secret, so we only check for non-internal secret here.
+		return nil
+	}
+
+	// If certManagementPolicy is userProvidedOnly, the operator should not create any certificates automatically.
+	if cr.Spec.TLS != nil && cr.Spec.TLS.CertManagementPolicy == api.CertManagementUserProvidedOnly {
+		if k8serrors.IsNotFound(errSecret) {
+			// The user opted to manage TLS secrets themselves but hasn't created them yet
+			// (e.g. during initial cluster creation). Don't bring up the cluster without TLS:
+			// wait in init state until the user provides the secret.
+			logf.FromContext(ctx).Info("waiting for user-provided TLS secret, certManagementPolicy is userProvidedOnly", "secret", api.SSLSecretName(cr))
+			cr.Status.AddCondition(api.ClusterCondition{
+				Status:  api.ConditionFalse,
+				Type:    api.ConditionTypeTLSSecretsReady,
+				Reason:  "TLSSecretNotFound",
+				Message: fmt.Sprintf("TLS secret %s is missing, certManagementPolicy is userProvidedOnly", api.SSLSecretName(cr)),
+			})
+			return errTLSNotReady
+		}
+		logf.FromContext(ctx).Info("certManagementPolicy is userProvidedOnly, skipping automatic certificate management")
+		return nil
+	}
+
+	if k8serrors.IsNotFound(errSecret) && errInternalSecret == nil && isCustomSecretInternal {
+		// If the user has only created an internal secret, we should create a copy of it as a non-internal secret.
+		newSecret := secretInternalObj.DeepCopy()
+		newSecret.ObjectMeta = metav1.ObjectMeta{
+			Name:                       api.SSLSecretName(cr),
+			Namespace:                  secretInternalObj.Namespace,
+			DeletionGracePeriodSeconds: secretInternalObj.DeletionGracePeriodSeconds,
+			Labels:                     secretInternalObj.Labels,
+			Annotations:                secretInternalObj.Annotations,
+			OwnerReferences:            secretInternalObj.OwnerReferences,
+			Finalizers:                 secretInternalObj.Finalizers,
+			ManagedFields:              secretInternalObj.ManagedFields,
+		}
+		if err := r.client.Create(ctx, newSecret); err != nil {
+			return errors.Wrap(err, "failed to create copy of internal secret")
+		}
+		return nil
+	}
+
+	ok, err := r.isCertManagerInstalled(ctx, cr.Namespace)
+	if err != nil {
+		return errors.Wrap(err, "check cert-manager")
+	}
+	if !ok {
+		if errSecret == nil && errInternalSecret == nil {
+			if r.needsManualSSLUpdate(ctx, cr, &secretObj) {
+				return r.updateSSLManually(ctx, cr)
+			}
+			return nil
+		}
+		err = r.createSSLManually(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "create ssl manually")
+		}
+		return nil
+	}
+	err = r.createSSLByCertManager(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "create ssl by cert-manager")
+	}
+	return nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) isCertManagerInstalled(ctx context.Context, ns string) (bool, error) {
+	c := r.newCertManagerCtrlFunc(r.client, r.scheme, true)
+	err := c.Check(ctx, r.restConfig, ns)
+	if err != nil {
+		switch {
+		case errors.Is(err, tls.ErrCertManagerNotFound):
+			return false, nil
+		case errors.Is(err, tls.ErrCertManagerNotReady):
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) doAllStsHasLatestTLS(ctx context.Context, cr *api.PerconaServerMongoDB) (bool, error) {
+	sfsList := appsv1.StatefulSetList{}
+	if err := r.client.List(
+		ctx, &sfsList,
+		&client.ListOptions{
+			Namespace: cr.Namespace,
+			LabelSelector: labels.SelectorFromSet(map[string]string{
+				naming.LabelKubernetesInstance: cr.Name,
+			}),
+		},
+	); err != nil {
+		return false, errors.Wrap(err, "failed to get statefulset list")
+	}
+
+	sslAnn, err := r.sslAnnotation(ctx, cr)
+	if err != nil {
+		if errors.Is(err, errTLSNotReady) {
+			return false, nil
+		}
+		return false, errors.Wrap(err, "failed to get ssl annotations")
+	}
+	for _, sts := range sfsList.Items {
+		for k, v := range sslAnn {
+			if sts.Spec.Template.Annotations[k] != v {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) createSSLByCertManager(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx).WithName("createSSLByCertManager")
+
+	dryController := r.newCertManagerCtrlFunc(r.client, r.scheme, true)
+	// checking if certificates will be updated
+	applyStatus, err := r.applyCertManagerCertificates(ctx, cr, dryController)
+	if err != nil {
+		return errors.Wrap(err, "apply cert-manager certificates")
+	}
+
+	if applyStatus == util.ApplyStatusUnchanged {
+		// If we have merged the old CA and all sts are ready,
+		// we should recreate the secrets by deleting them.
+		uptodate, err := r.isAllSfsUpToDate(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "check sfs")
+		}
+		// These sts should also have latest tls secrets
+		hasSSL, err := r.doAllStsHasLatestTLS(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "has ssl")
+		}
+		if uptodate && hasSSL {
+			secretNames := []string{
+				api.SSLInternalSecretName(cr),
+				api.SSLSecretName(cr),
+			}
+			// We should be sure that old CA is merged.
+			// mergeNewCA will delete old secrets if they are not needed.
+			for _, name := range secretNames {
+				_, err := r.getSecret(ctx, cr, name+"-old")
+				if client.IgnoreNotFound(err) != nil {
+					return errors.Wrap(err, "get secret")
+				}
+				if err != nil {
+					continue
+				}
+				log.Info("Old secret exists, merging ca", "secret", name+"-old")
+				if err := r.mergeNewCA(ctx, cr); err != nil {
+					return errors.Wrap(err, "update secrets with old ones")
+				}
+				return nil
+			}
+
+			externalIssuer, err := r.isExternalIssuer(ctx, cr)
+			if err != nil {
+				return errors.Wrap(err, "check external issuer")
+			}
+			if externalIssuer {
+				// The CA is owned by the external issuer, the operator must not recreate the secrets.
+				return nil
+			}
+
+			caCert := tls.CertificateCA(cr)
+			caSecret, err := r.getSecretInNamespace(ctx, caCert.Namespace(), caCert.SecretName())
+			if err != nil {
+				if k8serrors.IsNotFound(err) {
+					return nil
+				}
+				return errors.Wrap(err, "failed to get ca secret")
+			}
+
+			for _, name := range secretNames {
+				secret, err := r.getSecret(ctx, cr, name)
+				if err != nil {
+					if k8serrors.IsNotFound(err) {
+						continue
+					}
+					return errors.Wrap(err, "get secret")
+				}
+
+				if bytes.Equal(secret.Data["ca.crt"], caSecret.Data["ca.crt"]) {
+					continue
+				}
+
+				// Mongos pods will only accept the first part of the CA.
+				// After the secret recreation, all mongod pods will have the last part of the CA
+				// and mongos won't be able to connect to them.
+				// So we should update the mongos pods before the mongod pods.
+				if err := r.setUpdateMongosFirst(ctx, cr); err != nil {
+					return errors.Wrap(err, "set update mongos first")
+				}
+
+				log.Info("CA is not up to date. Recreating secret", "secret", secret.Name)
+				if err := r.client.Delete(ctx, secret); err != nil {
+					return err
+				}
+			}
+		}
+
+		return nil
+	}
+
+	log.Info("updating cert-manager certificates")
+
+	if err := r.updateCertManagerCerts(ctx, cr); err != nil {
+		return errors.Wrap(err, "update cert mangager certs")
+	}
+
+	return nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) getSecret(ctx context.Context, cr *api.PerconaServerMongoDB, name string) (*corev1.Secret, error) {
+	return r.getSecretInNamespace(ctx, cr.Namespace, name)
+}
+
+func (r *ReconcilePerconaServerMongoDB) getSecretInNamespace(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	secret := new(corev1.Secret)
+	err := r.client.Get(
+		ctx,
+		types.NamespacedName{
+			Namespace: namespace,
+			Name:      name,
+		},
+		secret,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return secret, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) updateCertManagerCerts(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx)
+
+	secrets := []string{
+		api.SSLSecretName(cr),
+		api.SSLInternalSecretName(cr),
+	}
+	log.Info("Creating old secrets")
+	for _, name := range secrets {
+		secret, err := r.getSecret(ctx, cr, name)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return errors.Wrap(err, "get secret")
+		}
+		newSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      secret.Name + "-old",
+				Namespace: secret.Namespace,
+				Labels:    naming.ClusterLabels(cr),
+			},
+			Data: secret.Data,
+		}
+		if cr.CompareVersion("1.17.0") < 0 {
+			newSecret.Labels = nil
+		}
+
+		if err := r.client.Create(ctx, newSecret); err != nil {
+			return errors.Wrap(err, "create secret")
+		}
+	}
+
+	c := r.newCertManagerCtrlFunc(r.client, r.scheme, false)
+	log.Info("applying new certificates")
+	if _, err := r.applyCertManagerCertificates(ctx, cr, c); err != nil {
+		return errors.Wrap(err, "failed to apply cert-manager certificates")
+	}
+
+	log.Info("migrating new ca")
+	if err := r.mergeNewCA(ctx, cr); err != nil {
+		return errors.Wrap(err, "update secrets with old ones")
+	}
+	return nil
+}
+
+// mergeNewCA overwrites current ssl secrets with the old ones, but merges ca.crt from the current secret
+func (r *ReconcilePerconaServerMongoDB) mergeNewCA(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx)
+	c := tls.NewCertManagerController(r.client, r.scheme, false)
+	// In versions 1.14.0 and below, these secrets contained different ca.crt
+	oldCA, err := c.GetMergedCA(ctx, cr, []string{
+		api.SSLInternalSecretName(cr) + "-old",
+		api.SSLSecretName(cr) + "-old",
+	})
+	if err != nil {
+		return errors.Wrap(err, "get old ca")
+	}
+	if len(oldCA) == 0 {
+		return nil
+	}
+
+	secretNames := []string{
+		api.SSLInternalSecretName(cr),
+		api.SSLSecretName(cr),
+	}
+
+	newCA, err := c.GetMergedCA(ctx, cr, secretNames)
+	if err != nil {
+		return errors.Wrap(err, "get new ca")
+	}
+
+	for _, secretName := range secretNames {
+		secret, err := r.getSecret(ctx, cr, secretName)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return errors.Wrap(err, "get ca secret")
+		}
+		oldSecret, err := r.getSecret(ctx, cr, secretName+"-old")
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return errors.Wrap(err, "get ca secret")
+		}
+
+		mergedCA, err := tls.MergePEM(oldCA, newCA)
+		if err != nil {
+			return errors.Wrap(err, "failed to merge ca")
+		}
+
+		// If secret was already updated, we should delete the old one
+		if bytes.Equal(mergedCA, secret.Data["ca.crt"]) {
+			if err := r.client.Delete(ctx, oldSecret); err != nil {
+				return err
+			}
+			log.Info("new ca is already in secret, deleting old secret")
+			continue
+		}
+
+		secret.Data = oldSecret.Data
+		secret.Data["ca.crt"] = mergedCA
+
+		if err := r.client.Update(ctx, secret); err != nil {
+			return errors.Wrap(err, "update ca secret")
+		}
+	}
+
+	return nil
+}
+
+// isExternalIssuer reports whether the certificates are issued by an issuer the operator doesn't manage.
+func (r *ReconcilePerconaServerMongoDB) isExternalIssuer(ctx context.Context, cr *api.PerconaServerMongoDB) (bool, error) {
+	if tls.IsExternalIssuer(cr) {
+		if cr.Spec.TLS.IssuerConf.Name == "" {
+			return false, errors.New("external issuer requires tls.issuerConf.name")
+		}
+		return true, nil
+	}
+
+	userIssuer, err := tls.IsUserIssuer(ctx, r.client, cr)
+	if err != nil {
+		return false, errors.Wrap(err, "check user issuer")
+	}
+
+	return userIssuer, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) applyCertManagerCertificates(ctx context.Context, cr *api.PerconaServerMongoDB, c tls.CertManagerController) (util.ApplyStatus, error) {
+	applyStatus := util.ApplyStatusUnchanged
+	applyFunc := func(f func() (util.ApplyStatus, error)) error {
+		status, err := f()
+		if err != nil {
+			return err
+		}
+		if status != util.ApplyStatusUnchanged {
+			applyStatus = status
+		}
+		return nil
+	}
+
+	externalIssuer, err := r.isExternalIssuer(ctx, cr)
+	if err != nil {
+		return "", err
+	}
+
+	if !externalIssuer {
+		if err := applyFunc(func() (util.ApplyStatus, error) {
+			return c.ApplyCAIssuer(ctx, cr)
+		}); err != nil {
+			return "", errors.Wrap(err, "apply ca issuer")
+		}
+
+		caCert := tls.CertificateCA(cr)
+
+		if err := applyFunc(func() (util.ApplyStatus, error) {
+			return c.ApplyCertificate(ctx, cr, caCert)
+		}); err != nil {
+			return "", errors.Wrap(err, "create ca certificate")
+		}
+
+		if err := c.WaitForCerts(ctx, cr, caCert); err != nil {
+			return "", errors.Wrap(err, "failed to wait for ca cert")
+		}
+
+		if err := applyFunc(func() (util.ApplyStatus, error) {
+			return c.ApplyIssuer(ctx, cr)
+		}); err != nil {
+			return "", errors.Wrap(err, "create issuer")
+		}
+	}
+
+	tlsCert := tls.CertificateTLS(cr, false)
+	if err := applyFunc(func() (util.ApplyStatus, error) {
+		return c.ApplyCertificate(ctx, cr, tlsCert)
+	}); err != nil {
+		return "", errors.Wrap(err, "create certificate")
+	}
+
+	certificates := []tls.Certificate{tlsCert}
+
+	if internalCert := tls.CertificateTLS(cr, true); tlsCert.SecretName() != internalCert.SecretName() {
+		if err := applyFunc(func() (util.ApplyStatus, error) {
+			return c.ApplyCertificate(ctx, cr, internalCert)
+		}); err != nil {
+			return "", errors.Wrap(err, "create certificate")
+		}
+		certificates = append(certificates, internalCert)
+	}
+
+	if err := c.WaitForCerts(ctx, cr, certificates...); err != nil {
+		return "", errors.Wrap(err, "failed to wait for certs")
+	}
+	return applyStatus, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) createSSLManually(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	certificateDNSNames := tls.GetCertificateSans(cr)
+
+	owner, err := OwnerRef(cr, r.scheme)
+	if err != nil {
+		return err
+	}
+	ownerReferences := []metav1.OwnerReference{owner}
+
+	// Get or create CA secret
+	caCertPEM, caKeyPEM, err := r.getOrCreateManualCA(ctx, cr, ownerReferences, naming.ClusterLabels(cr))
+	if err != nil {
+		return errors.Wrap(err, "get or create CA")
+	}
+
+	// Issue TLS certs signed by the shared CA
+	for _, secretName := range []string{api.SSLSecretName(cr), api.SSLInternalSecretName(cr)} {
+		tlsCert, tlsKey, err := tls.IssueWithCA(certificateDNSNames, caCertPEM, caKeyPEM)
+		if err != nil {
+			return errors.Wrapf(err, "issue TLS certificate for %s", secretName)
+		}
+
+		secretObj := corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            secretName,
+				Namespace:       cr.Namespace,
+				OwnerReferences: ownerReferences,
+				Labels:          naming.ClusterLabels(cr),
+			},
+			Data: map[string][]byte{
+				"ca.crt":  caCertPEM,
+				"tls.crt": tlsCert,
+				"tls.key": tlsKey,
+			},
+			Type: corev1.SecretTypeTLS,
+		}
+		if err := r.createSSLSecret(ctx, &secretObj); err != nil {
+			return errors.Wrapf(err, "create TLS secret %s", secretName)
+		}
+	}
+
+	return nil
+}
+
+// getOrCreateManualCA returns the CA cert and key from the existing CA secret, or creates a new one.
+func (r *ReconcilePerconaServerMongoDB) getOrCreateManualCA(ctx context.Context, cr *api.PerconaServerMongoDB, ownerRefs []metav1.OwnerReference, labels map[string]string) (caCert, caKey []byte, err error) {
+	caSecretName := tls.ManualCASecretName(cr)
+	caSecret, err := r.getSecret(ctx, cr, caSecretName)
+	if err == nil {
+		return caSecret.Data["ca.crt"], caSecret.Data["ca.key"], nil
+	}
+	if !k8serrors.IsNotFound(err) {
+		return nil, nil, errors.Wrap(err, "get CA secret")
+	}
+
+	caCertPEM, caKeyPEM, err := tls.IssueCA()
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "issue CA")
+	}
+
+	caSecretObj := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            caSecretName,
+			Namespace:       cr.Namespace,
+			OwnerReferences: ownerRefs,
+			Labels:          labels,
+		},
+		Data: map[string][]byte{
+			"ca.crt": caCertPEM,
+			"ca.key": caKeyPEM,
+		},
+	}
+	if err := r.client.Create(ctx, caSecretObj); err != nil {
+		return nil, nil, errors.Wrap(err, "create CA secret")
+	}
+
+	return caCertPEM, caKeyPEM, nil
+}
+
+// needsManualSSLUpdate checks if the TLS certificate SANs differ from the expected SANs.
+func (r *ReconcilePerconaServerMongoDB) needsManualSSLUpdate(ctx context.Context, cr *api.PerconaServerMongoDB, sslSecret *corev1.Secret) bool {
+	if sslSecret == nil || len(sslSecret.Data["tls.crt"]) == 0 {
+		return false
+	}
+
+	currentSANs, err := tls.GetDNSNamesFromCert(sslSecret.Data["tls.crt"])
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "failed to parse TLS certificate SANs")
+		return false
+	}
+
+	expectedSANs := tls.GetCertificateSans(cr)
+
+	sort.Strings(currentSANs)
+	sort.Strings(expectedSANs)
+
+	return !slices.Equal(currentSANs, expectedSANs)
+}
+
+// updateSSLManually re-signs TLS certificates with the existing CA when SANs change.
+func (r *ReconcilePerconaServerMongoDB) updateSSLManually(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx).WithName("updateSSLManually")
+
+	caSecretName := tls.ManualCASecretName(cr)
+	caSecret, err := r.getSecret(ctx, cr, caSecretName)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			// CA secret doesn't exist (created before this feature). Cannot re-sign safely.
+			log.Info("CA secret not found, skipping manual SSL update. Delete TLS secrets to trigger full regeneration.", "secret", caSecretName)
+			return nil
+		}
+		return errors.Wrap(err, "get CA secret")
+	}
+
+	caCertPEM := caSecret.Data["ca.crt"]
+	caKeyPEM := caSecret.Data["ca.key"]
+
+	certificateDNSNames := tls.GetCertificateSans(cr)
+	log.Info("SANs changed, re-signing TLS certificates with existing CA")
+
+	for _, secretName := range []string{api.SSLSecretName(cr), api.SSLInternalSecretName(cr)} {
+		secret, err := r.getSecret(ctx, cr, secretName)
+		if err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return errors.Wrapf(err, "get secret %s", secretName)
+		}
+
+		tlsCert, tlsKey, err := tls.IssueWithCA(certificateDNSNames, caCertPEM, caKeyPEM)
+		if err != nil {
+			return errors.Wrapf(err, "re-sign TLS certificate for %s", secretName)
+		}
+
+		secret.Data["tls.crt"] = tlsCert
+		secret.Data["tls.key"] = tlsKey
+
+		if err := r.client.Update(ctx, secret); err != nil {
+			return errors.Wrapf(err, "update secret %s", secretName)
+		}
+		log.Info("TLS certificate re-signed", "secret", secretName)
+	}
+
+	return nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) createSSLSecret(ctx context.Context, secret *corev1.Secret) error {
+	oldSecret := new(corev1.Secret)
+
+	err := r.client.Get(ctx, types.NamespacedName{
+		Name:      secret.GetName(),
+		Namespace: secret.GetNamespace(),
+	}, oldSecret)
+
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return errors.Wrap(err, "get object")
+	}
+
+	if k8serrors.IsNotFound(err) {
+		return r.client.Create(ctx, secret)
+	}
+
+	return nil
+}

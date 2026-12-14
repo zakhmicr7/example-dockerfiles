@@ -1,0 +1,13 @@
+docs/**
+code-of-conduct.md
+CONTRIBUTING.md
+README.md
+.gitattributes
+.gitignore
+LICENSE
+operator.png
+kubernetes.svg
+e2e-tests/release_versions
+.github/**
+.e2eignore
+installers/olm/**
