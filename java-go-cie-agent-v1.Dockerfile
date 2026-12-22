@@ -13,11 +13,11 @@
 #     -t <tag> \
 #     .
 
-FROM us-west1-docker.pkg.dev/gar-setup/docker/ubi9/java17:17.0.20_8
+# Hardened base: openjdk 17 (-dev tag: this is a CI agent image that needs a shell and apk).
+FROM pkg.harness.io/ymqymgu2ndutnzqyzs00ot/hhi-images-mmkbs8/openjdk:17.0.21.1-dev@sha256:3d7835f7437c5bad6e48f120ae008c302eb3ec82a34cffa0864e24eafb156505
 
+# The original image ran as root; the hardened base's user is uid 1000.
 USER root
-
-RUN microdnf install yum
 
 RUN mkdir -p /deployments
 
@@ -29,58 +29,35 @@ ENV JAVA_APP_DIR=/deployments \
 COPY run-java.sh /deployments/
 RUN chmod 755 /deployments/run-java.sh
 
-##TODO: Check mongo is req
-COPY mongodb-org-4.4.repo /etc/yum.repos.d/
-COPY google-cloud-sdk.repo /etc/yum.repos.d/
-
+# glibc-locale-en ships en_US.UTF-8 (already in the base, kept explicit below)
 ENV LC_ALL en_US.UTF-8
 ENV CC /usr/bin/gcc
 ENV CXX /usr/bin/g++
 
-ARG KUBECTL_VERSION=v1.13.2
-ARG PLATFORM=linux
-ARG HELM_VERSION=2.17.0
-ARG SONARQUBE_VERSION=4.7.0.2747
-
+# Package substitutions (microdnf/yum -> apk from the hardened catalogue):
+# - yum, yum-utils, redhat-rpm-config and the docker/mongo/google yum repos: dropped (rpm package manager tooling)
+# - nodejs -> nodejs-16 (+ npm-10), python -> python-3.10 (already provides `python`; python-as-3.10 conflicts with it)
+# - gcc, gcc-c++ -> gcc-11-default (keeps gcc 11 line); glibc-devel -> glibc-dev; zlib-devel -> zlib-dev
+# - rpm-build -> rpm; mongodb-org-shell -> mongo-7.0 (`mongo` shell); google-cloud-cli -> google-cloud-sdk
+# - docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin -> docker-29 (cli, dockerd, compose, buildx), containerd-2
+# - bazel (bazelisk download), kubectl, helm, maven, go downloads -> catalogue packages
+# - GNU tools and tools the original image shipped: coreutils, findutils, grep, sed, gawk, gnutar, gzip, diffutils, util-linux-misc, procps, etc.
+# - sonar-scanner download: no catalogue package, dropped
 ##TODO: google-cloud-cli can be removed, update pipelines for the same
-RUN yum install -y nodejs python mongodb-org-shell google-cloud-cli autoconf binutils gdb glibc-devel redhat-rpm-config rpm-build wget git gcc gcc-c++ jq bc zlib-devel yum-utils --nodocs --skip-broken \
-    && yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo\
-    && yum install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin \
+RUN apk add --no-cache \
+        nodejs-16 npm-10 python-3.10 \
+        mongo-7.0 google-cloud-sdk \
+        autoconf binutils gdb glibc-dev zlib-dev rpm wget git gcc-11-default jq bc make patch m4 \
+        docker-29 containerd-2 \
+        bazelisk kubectl-1.33-default helm-3 maven-3.9 go-1.25 \
+        coreutils findutils grep sed gawk gnutar gzip diffutils util-linux-misc procps \
+        bash unzip zip xz bzip2 zstd file less openssl openssh openssh-client perl pkgconf gnupg ca-certificates \
+        acl attr binutils-gold ed elfutils expat glib libcap libxml2 libgpg-error gpgme util-linux keyutils shadow nftables iptables-nft libselinux \
     && git --version \
-    && curl -Lo /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/download/v1.7.4/bazelisk-linux-amd64 \
-    && chown root:root /usr/local/bin/bazel \
-    && chmod 0755 /usr/local/bin/bazel \
-    && bazel version \
-    && cd / \
-    && rm -rf /tmp/* \
-    && yum clean all \
-    && rm -rf /var/tmp/yum-* \
-    && curl  -s -L -o kubectl https://app.harness.io/storage/harness-download/kubernetes-release/release/${KUBECTL_VERSION}/bin/${PLATFORM}/amd64/kubectl \
-    && chmod +x kubectl \
-    && mv kubectl /usr/bin \
-    && wget -q https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz -O - | tar -xzO linux-amd64/helm > /usr/local/bin/helm \
-    && chmod +x /usr/local/bin/helm \
-    && wget -q https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONARQUBE_VERSION}-linux.zip \
-    && unzip sonar-scanner-cli-${SONARQUBE_VERSION}-linux.zip\
-    && mv sonar-scanner-${SONARQUBE_VERSION}-linux /opt/ \
-    && rm -f sonar-scanner-cli-${SONARQUBE_VERSION}-linux.zip \
-    && wget https://archive.apache.org/dist/maven/maven-3/3.6.1/binaries/apache-maven-3.6.1-bin.tar.gz \
-    && tar -xf apache-maven-3.6.1-bin.tar.gz && mv apache-maven-3.6.1/ /usr/local/src/apache-maven \
-    && echo "export M2_HOME=/usr/local/src/apache-maven \
-    && export PATH=\${M2_HOME}/bin:\${PATH}" > /etc/profile.d/maven.sh \
-    && chmod +x /etc/profile.d/maven.sh \
-    && source /etc/profile.d/maven.sh \
-    && rm apache-maven-3.6.1-bin.tar.gz \
-    && cd / && rm -rf /tmp/*
+    && ln -s "$(command -v bazelisk)" /usr/local/bin/bazel
 
 CMD [ "/deployments/run-java.sh" ]
 
-RUN curl -OL https://go.dev/dl/go1.25.7.linux-amd64.tar.gz \
-    && tar -xvf go1.25.7.linux-amd64.tar.gz \
-    && mv go/ /usr/local/ \
-    && rm -rf go1.25.7.linux-amd64.tar.gz
-
-ENV PATH ${PATH}:/opt/gsutil:/usr/local/go/bin:/opt/sonar-scanner-${SONARQUBE_VERSION}-linux/bin
-
-ENV GOROOT /usr/local/go
 ENV GOPATH /usr/local
+
+WORKDIR /opt/harness
