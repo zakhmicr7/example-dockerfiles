@@ -1,6 +1,10 @@
 ARG BASE_IMAGE=ubi10
 
-FROM --platform=${BUILDPLATFORM} golang:1.26 AS go_builder
+# Hardened go dev image (shell + apk) replaces golang:1.26
+FROM --platform=${BUILDPLATFORM} harness0.harness.io/oci/hhi-images-4x8h6l/go:1.26.12-dev@sha256:ec03fcf88e6469fdb9880fe94915d5db29dc1a86d95207f010896523fe8240c4 AS go_builder
+USER root
+# GNU find/sed/grep are needed by the license-collecting step (-regextype, -iregex, sed -E); busybox applets lack them
+RUN apk add --no-cache findutils sed grep
 WORKDIR /go/src/github.com/percona/percona-server-mongodb-operator
 
 COPY psmdbo/go.mod psmdbo/go.sum ./
@@ -36,8 +40,15 @@ RUN find $GOPATH/pkg/mod -regextype posix-extended -iregex '.*(license|notice)(\
             sh -c 'mkdir -pv /licenses/$(echo "$0" | sed -E "s/\/(license|notice).*$//gi") \
                    && cp -v "$0" /licenses/$(echo "$0" | sed -E "s/\/(license|notice).*$//gi")' {} \;
 
-FROM registry.access.redhat.com/${BASE_IMAGE}/ubi-minimal AS ubi
-RUN microdnf update -y && microdnf clean all
+# ubi-minimal has no hardened image and ships no language runtime: use busybox (-dev for shell and apk,
+# since init-entrypoint.sh is a bash script run in this image).
+FROM harness0.harness.io/oci/hhi-images-4x8h6l/busybox:1.38.0-dev@sha256:9d6fbb2013322d1c4644fc300473e0642ef04ed72436a4f51fbdfc969bb0e326 AS ubi
+USER root
+# Replaces microdnf update; packages replace the ubi-minimal base's tools (bash, coreutils-single, curl, findutils,
+# gawk, grep, sed, ca-certificates, libcap, libxml2, glib2, p11-kit-trust, glibc-common).
+# Left out: rpm, microdnf, alternatives, libmodulemd (RPM tooling of the old OS).
+RUN apk add --no-cache bash coreutils curl findutils gawk grep sed ca-certificates \
+        libcap-utils libxml2-utils glib p11-kit p11-kit-trust glibc posix-libc-utils
 
 LABEL name="Percona Server for MongoDB Operator" \
       vendor="Percona" \
@@ -59,3 +70,5 @@ COPY psmdbo/build/logcollector /logcollector
 COPY psmdbo/build/mongot-entrypoint.sh /mongot-entrypoint.sh
 
 USER 2
+# original image inherited CMD /bin/bash from ubi-minimal
+CMD ["/bin/bash"]
