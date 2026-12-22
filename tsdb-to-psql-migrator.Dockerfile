@@ -8,30 +8,39 @@
 # TimescaleDB to PostgreSQL Migration Tool
 # Multi-stage build for optimized image size
 
-FROM postgres:14.20-bookworm AS base
+# Hardened postgres -dev image: the build needs a shell and apk. It already ships
+# bash, curl, ca-certificates and the PostgreSQL client tools (psql, pg_dump, pg_isready).
+FROM pkg.qa0.harness.io/ppblw9yprharzps_jtwt7g/hhi-images-fm7xmh/postgres:14.25-dev@sha256:a58586a01779e11a8696c141e9f629bafc2a033d8f18d4eee813a383abafb320 AS base
 
-# Install required tools
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash \
-    curl \
+# Hardened images run as non-root by default; apk needs root
+USER root
+
+# Install required tools from the hardened package catalogue (apt -> apk):
+#  - jq, zstd, findutils, coreutils, gzip, util-linux: same names
+#  - tar -> gnutar; util-linux-misc provides column (used by the scripts)
+#  - grep, sed, gawk, diffutils, openssl, xz: GNU tools the original Debian image shipped
+#  - kubectl-1.37-default replaces the downloaded latest-stable kubectl (no URL download)
+#  - bash, curl, ca-certificates are removed: already shipped by the base image
+RUN apk add --no-cache \
     jq \
-    ca-certificates \
     findutils \
     coreutils \
     util-linux \
+    util-linux-misc \
     zstd \
-    tar \
+    gnutar \
     gzip \
-    && rm -rf /var/lib/apt/lists/*
+    grep \
+    sed \
+    gawk \
+    diffutils \
+    openssl \
+    xz \
+    kubectl-1.37-default
 
-# Install kubectl for Kubernetes operations
-RUN curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && \
-    chmod +x kubectl && \
-    mv kubectl /usr/local/bin/kubectl
-
-# Create migration user and directories
-RUN groupadd -g 1000 migrator && \
-    useradd -m -u 1000 -g migrator migrator && \
+# Create migration user and directories (busybox adduser/addgroup)
+RUN addgroup -g 1000 migrator && \
+    adduser -D -u 1000 -G migrator migrator && \
     mkdir -p /migration-data /scripts && \
     chown -R migrator:migrator /migration-data /scripts
 
@@ -72,5 +81,6 @@ CMD pg_isready -h ${POSTGRES_HOST:-localhost} -p ${POSTGRES_PORT:-5432} || exit 
 # Switch to non-root user
 USER migrator
 
-# Default command
+# Original image inherited the postgres entrypoint; keep it, with the original CMD
+ENTRYPOINT ["/usr/bin/docker-entrypoint.sh"]
 CMD ["/bin/bash"]
