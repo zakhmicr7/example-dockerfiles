@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 # Stage 1: build drone-git from source against an up-to-date Go toolchain so
 # the produced binary embeds the patched stdlib + golang.org/x/crypto.
-FROM golang:1.25.11 AS drone-git-builder
+# Hardened go -dev image (shell, git and apk for the build steps); 1.25.14 is the
+# nearest hardened tag at or above the original 1.25.11.
+FROM pkg.harness.io/ymqymgu2ndutnzqyzs00ot/hhi-images-mmkbs8/go:1.25.14-dev@sha256:3203a3742b9292c316a8e41ba558c3b0cc6847a46a4772ad98b98e8dc769b7fb AS drone-git-builder
 WORKDIR /src
 COPY drone-git/go.mod drone-git/go.sum ./
 RUN go mod download
@@ -13,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 # Stage 2: build git-lfs from source under the same Go toolchain. The
 # pre-built upstream tarball ships with go1.25.3 stdlib (drives the critical
 # CVE in this image), so we re-vendor it here.
-FROM golang:1.25.11 AS git-lfs-builder
+FROM pkg.harness.io/ymqymgu2ndutnzqyzs00ot/hhi-images-mmkbs8/go:1.25.14-dev@sha256:3203a3742b9292c316a8e41ba558c3b0cc6847a46a4772ad98b98e8dc769b7fb AS git-lfs-builder
 ARG GIT_LFS_VERSION=v3.7.1
 RUN git clone --depth 1 --branch ${GIT_LFS_VERSION} https://github.com/git-lfs/git-lfs.git /src
 WORKDIR /src
@@ -27,40 +29,57 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags='-s -w' \
         -o /out/git-lfs .
 
-# Stage 3: runtime image. ubi10-minimal:10.2 ships openssl-libs 3.5.5-4.el10_2
-# (resolves CVE-2026-45447) and refreshed perl/git RPMs.
-FROM redhat/ubi10-minimal:10.2
+# Stage 3: runtime image (originally redhat/ubi10-minimal:10.2).
+# Generic OS base with no language runtime: hardened busybox (-dev tag, since
+# the build steps need a shell and apk). Runs as root during the build, like the
+# original.
+FROM pkg.harness.io/ymqymgu2ndutnzqyzs00ot/hhi-images-mmkbs8/busybox:1.38.0-dev@sha256:9d6fbb2013322d1c4644fc300473e0642ef04ed72436a4f51fbdfc969bb0e326
 USER root
 
-RUN microdnf update -y --nodocs --setopt=install_weak_deps=0 && \
-    microdnf install -y --nodocs \
+# microdnf packages replaced with the hardened apk catalogue:
+#   shadow-utils -> shadow, tar -> gnutar, openssh -> openssh-client/keygen/keyscan
+#   (no sshd was installed originally). GNU tools (coreutils, findutils, grep, sed,
+#   gawk, gzip, diffutils) and bash kept because busybox applets lack GNU options.
+#   curl kept: shipped by the original image and used by users' pipelines.
+#   microdnf update/clean removed (apk --no-cache).
+RUN apk add --no-cache \
       ca-certificates \
       unzip \
       git \
-      tar \
-      openssh \
+      gnutar \
+      openssh-client \
+      openssh-keygen \
+      openssh-keyscan \
       perl \
-      shadow-utils \
-      findutils && \
-    microdnf clean all
+      shadow \
+      findutils \
+      bash \
+      coreutils \
+      curl \
+      diffutils \
+      gawk \
+      grep \
+      gzip \
+      sed \
+      aws-cli-2
 
-# Install AWS CLI v2 (official binary - no Python/pip transitive dependencies)
-RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip && \
-    unzip -q awscliv2.zip && \
-    ./aws/install && \
-    rm -rf aws awscliv2.zip
+# AWS CLI v2 now comes from the hardened catalogue (aws-cli-2) instead of the
+# downloaded official installer.
 
 COPY --from=git-lfs-builder /out/git-lfs /usr/local/bin/git-lfs
 RUN chmod +x /usr/local/bin/git-lfs
 
-RUN chmod -R 777 /etc/ssh
+RUN mkdir -p /etc/ssh && chmod -R 777 /etc/ssh
 
 # Remove unnecessary SSL keys
 RUN rm -rf /usr/share/doc/perl-IO-Socket-SSL \
           /usr/share/doc/perl-Net-SSLeay/examples/server_key.pem
 
 
-RUN groupadd drone && adduser -g drone -s /bin/sh -u 1000 drone
+# The hardened busybox base already has a "busybox" user/group at uid/gid 1000;
+# remove it so drone gets the same uid/gid 1000 as in the original image.
+RUN (userdel -r busybox || true) && (groupdel busybox 2>/dev/null || true) && \
+    groupadd -g 1000 drone && useradd -g drone -s /bin/sh -u 1000 -m drone
 # Add enhanced binary with embedded scc and telemetry
 # The binary embeds all posix scripts, so we don't need to copy them separately
 COPY --from=drone-git-builder /out/drone-git /usr/local/bin/drone-git
